@@ -38,7 +38,10 @@ def invoke(command, body, role, path=None, request_key=None):
     # Authorization-sensitive reads must see the currently committed policy.
     if command in getattr(domain, "NO_REPLAY", ()):
         request_key = None
-    with storage.transaction(path) as conn:
+    # New high-frequency briefing reads use a deferred read transaction and do
+    # not pay for an audit write; mutation commands retain the event chain.
+    read_only = command in getattr(domain, "READ_OPERATIONS", frozenset())
+    with storage.transaction(path, write=not read_only) as conn:
         if request_key:
             old = conn.execute(
                 "SELECT request_digest,result FROM service_replies WHERE operation=? AND role=? AND request_key=?",
@@ -49,7 +52,8 @@ def invoke(command, body, role, path=None, request_key=None):
                     raise BusinessError("Idempotency key was used with a different body")
                 return json.loads(old["result"])
         outcome = json.loads(canonical(handler(conn, body, role)))
-        conn.execute("INSERT INTO service_events(operation,role) VALUES(?,?)", (command, role))
+        if not read_only:
+            conn.execute("INSERT INTO service_events(operation,role) VALUES(?,?)", (command, role))
         if request_key:
             conn.execute(
                 "INSERT INTO service_replies VALUES(?,?,?,?,?)",
